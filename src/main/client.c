@@ -51,6 +51,7 @@ struct radclient_list {
 	uint32_t       	min_prefix;
 
 	bool		parsed;
+	bool		nas_ip_discriminator;	/* composite (src_ip, NAS-IP-Address) cache key */
 };
 
 
@@ -71,29 +72,43 @@ void client_free(RADCLIENT *client)
 }
 
 /*
- *	Callback for comparing two clients.
+ *	Composite cache key: compare (src_ip, proto, nas_ipaddr).
+ *
+ *	If either side has an unset nas_ipaddr (AF_UNSPEC), the comparator
+ *	falls back to ipaddr-only equality. This preserves the classic
+ *	behavior for static clients (that never set nas_ipaddr) and for
+ *	lookups where nas_ipaddr isn't available, while still letting
+ *	dynamic clients with explicitly set nas_ipaddr be distinguished.
+ *
+ *	This comparator can therefore safely replace client_ipaddr_cmp in
+ *	every tree — mixed static+dynamic trees behave correctly as long as
+ *	a given ipaddr is used by only one class of client.
  */
-static int client_ipaddr_cmp(void const *one, void const *two)
+static int client_ipaddr_nas_cmp(void const *one, void const *two)
 {
 	RADCLIENT const *a = one;
 	RADCLIENT const *b = two;
-#ifndef WITH_TCP
-
-	return fr_ipaddr_cmp(&a->ipaddr, &b->ipaddr);
-#else
 	int rcode;
 
 	rcode = fr_ipaddr_cmp(&a->ipaddr, &b->ipaddr);
 	if (rcode != 0) return rcode;
 
-	/*
-	 *	Wildcard match
-	 */
-	if ((a->proto == IPPROTO_IP) ||
-	    (b->proto == IPPROTO_IP)) return 0;
-
-	return (a->proto - b->proto);
+#ifdef WITH_TCP
+	if ((a->proto != IPPROTO_IP) && (b->proto != IPPROTO_IP)) {
+		rcode = a->proto - b->proto;
+		if (rcode != 0) return rcode;
+	}
 #endif
+
+	/*
+	 *	Either side has unset nas_ipaddr: treat as equal on ipaddr
+	 *	alone. Avoids the transitivity break that fr_ipaddr_cmp's
+	 *	AF_UNSPEC default (-1) would cause, and lets static clients
+	 *	coexist with nas-ip-keyed dynamic clients in the same tree.
+	 */
+	if (a->nas_ipaddr.af == AF_UNSPEC || b->nas_ipaddr.af == AF_UNSPEC) return 0;
+
+	return fr_ipaddr_cmp(&a->nas_ipaddr, &b->nas_ipaddr);
 }
 
 #ifdef WITH_STATS
@@ -294,10 +309,22 @@ check_list:
 	client->list = clients;
 
 	/*
-	 *	Create a tree for it.
+	 *	Remember on the list if any client enables composite
+	 *	(src_ip, NAS-IP-Address) cache keys — client_find_by_nas()
+	 *	uses this to decide whether to populate myclient.nas_ipaddr
+	 *	at lookup time.
+	 */
+	if (client->nas_ip_discriminator) clients->nas_ip_discriminator = true;
+
+	/*
+	 *	Create a tree for it. Always use the nas-aware comparator:
+	 *	it degrades to ipaddr-only equality when either side has an
+	 *	unset nas_ipaddr, so mixed trees (static clients added
+	 *	before the dynamic-clients master, e.g. the 127.0.0.1
+	 *	status-server client) behave correctly.
 	 */
 	if (!clients->trees[client->ipaddr.prefix]) {
-		clients->trees[client->ipaddr.prefix] = rbtree_create(clients, client_ipaddr_cmp, NULL, 0);
+		clients->trees[client->ipaddr.prefix] = rbtree_create(clients, client_ipaddr_nas_cmp, NULL, 0);
 		if (!clients->trees[client->ipaddr.prefix]) {
 			return false;
 		}
@@ -440,8 +467,14 @@ RADCLIENT *client_findbynumber(UNUSED const RADCLIENT_LIST *clients, UNUSED int 
 
 /*
  *	Find a client in the RADCLIENTS list.
+ *
+ *	If the list is configured with nas_ip_discriminator = yes and
+ *	nas_ipaddr is non-NULL, the host-prefix tree is searched using the
+ *	composite (src_ip, NAS-IP-Address) key. Other prefixes fall through
+ *	to the classic src-ip-only match.
  */
-RADCLIENT *client_find(RADCLIENT_LIST const *clients, fr_ipaddr_t const *ipaddr, int proto)
+RADCLIENT *client_find_by_nas(RADCLIENT_LIST const *clients, fr_ipaddr_t const *ipaddr,
+			      fr_ipaddr_t const *nas_ipaddr, int proto)
 {
   int32_t i, max_prefix;
 	RADCLIENT myclient;
@@ -466,9 +499,19 @@ RADCLIENT *client_find(RADCLIENT_LIST const *clients, fr_ipaddr_t const *ipaddr,
 	for (i = max_prefix; i >= (int32_t) clients->min_prefix; i--) {
 		void *data;
 
+		memset(&myclient, 0, sizeof(myclient));
 		myclient.ipaddr = *ipaddr;
 		myclient.proto = proto;
 		fr_ipaddr_mask(&myclient.ipaddr, i);
+
+		/*
+		 *	Only populate nas_ipaddr when looking up the host-prefix
+		 *	tree. Enclosing-network trees (prefix < max_prefix) use
+		 *	the classic comparator which ignores nas_ipaddr anyway.
+		 */
+		if ((i == max_prefix) && nas_ipaddr && clients->nas_ip_discriminator) {
+			myclient.nas_ipaddr = *nas_ipaddr;
+		}
 
 		if (!clients->trees[i]) continue;
 
@@ -477,6 +520,23 @@ RADCLIENT *client_find(RADCLIENT_LIST const *clients, fr_ipaddr_t const *ipaddr,
 	}
 
 	return NULL;
+}
+
+/*
+ *	Find a client in the RADCLIENTS list (classic src-ip-only lookup).
+ */
+RADCLIENT *client_find(RADCLIENT_LIST const *clients, fr_ipaddr_t const *ipaddr, int proto)
+{
+	return client_find_by_nas(clients, ipaddr, NULL, proto);
+}
+
+/*
+ *	True if the list uses composite (src_ip, NAS-IP-Address) keys.
+ */
+bool client_list_has_nas_discriminator(RADCLIENT_LIST const *clients)
+{
+	if (!clients) return false;
+	return clients->nas_ip_discriminator;
 }
 
 /*
@@ -537,6 +597,7 @@ static const CONF_PARSER client_config[] = {
 	{ "dynamic_clients", FR_CONF_OFFSET(PW_TYPE_STRING, RADCLIENT, client_server), NULL },
 	{ "lifetime", FR_CONF_OFFSET(PW_TYPE_INTEGER, RADCLIENT, lifetime), NULL },
 	{ "rate_limit", FR_CONF_OFFSET(PW_TYPE_BOOLEAN, RADCLIENT, rate_limit), NULL },
+	{ "nas_ip_discriminator", FR_CONF_OFFSET(PW_TYPE_BOOLEAN, RADCLIENT, nas_ip_discriminator), NULL },
 #endif
 
 #ifdef WITH_RADIUSV11
@@ -727,6 +788,8 @@ static const CONF_PARSER dynamic_config[] = {
 	{ "FreeRADIUS-Client-IPv6-Prefix", FR_CONF_OFFSET(PW_TYPE_IPV6_PREFIX, RADCLIENT, ipaddr), NULL },
 	{ "FreeRADIUS-Client-Src-IP-Address", FR_CONF_OFFSET(PW_TYPE_IPV4_ADDR, RADCLIENT, src_ipaddr), NULL },
 	{ "FreeRADIUS-Client-Src-IPv6-Address", FR_CONF_OFFSET(PW_TYPE_IPV6_ADDR, RADCLIENT, src_ipaddr), NULL },
+
+	{ "FreeRADIUS-Client-NAS-IP-Address", FR_CONF_OFFSET(PW_TYPE_IPV4_ADDR, RADCLIENT, nas_ipaddr), NULL },
 
 	{ "FreeRADIUS-Client-Require-MA", FR_CONF_OFFSET(PW_TYPE_BOOLEAN, RADCLIENT, dynamic_require_ma), NULL },
 
@@ -1336,6 +1399,7 @@ RADCLIENT *client_afrom_request(RADCLIENT_LIST *clients, REQUEST *request)
 	talloc_steal(c, c->cs);
 	c->ipaddr.af = AF_UNSPEC;
 	c->src_ipaddr.af = AF_UNSPEC;
+	c->nas_ipaddr.af = AF_UNSPEC;
 
 	/*
 	 *	Set these defaults from the main 0/0 client.  This
@@ -1402,6 +1466,12 @@ RADCLIENT *client_afrom_request(RADCLIENT_LIST *clients, REQUEST *request)
 #else
 				RWARN("Server not built with udpfromto, ignoring FreeRADIUS-Client-Src-IP-Address");
 #endif
+			} else if (da->attr == PW_FREERADIUS_CLIENT_NAS_IP_ADDRESS) {
+				RDEBUG2("nas_ipaddr = %s", strvalue);
+				c->nas_ipaddr.af = AF_INET;
+				c->nas_ipaddr.ipaddr.ip4addr.s_addr = vp->vp_ipaddr;
+				c->nas_ipaddr.prefix = 32;
+				cp = cf_pair_alloc(c->cs, "nas_ipaddr", strvalue, T_OP_SET, T_BARE_WORD, T_BARE_WORD);
 			}
 
 			break;

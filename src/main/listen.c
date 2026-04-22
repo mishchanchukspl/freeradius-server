@@ -101,6 +101,60 @@ static void client_timer_free(void *ctx)
 
 	client_free(client);
 }
+
+/*
+ *	Peek the plaintext NAS-IP-Address (RFC 2865, attribute code 4) from
+ *	the pending UDP datagram without consuming it. Returns true on
+ *	success and writes a fr_ipaddr_t to *out; returns false if the
+ *	attribute is absent, the packet is malformed, or the socket is not
+ *	UDP.
+ *
+ *	Used to disambiguate multiple NAS reachable via a shared tunnel IP
+ *	when the enclosing network has nas_ip_discriminator = yes.
+ */
+#define RADIUS_HEADER_LEN 20	/* RFC 2865: code + id + length + authenticator */
+
+static bool peek_nas_ip_address(int fd, int proto, fr_ipaddr_t *out)
+{
+	uint8_t		buffer[MAX_PACKET_LEN];
+	ssize_t		data_len;
+	size_t		packet_len, offset;
+
+	if (proto != IPPROTO_UDP) return false;
+
+	data_len = recvfrom(fd, buffer, sizeof(buffer), MSG_PEEK, NULL, NULL);
+	if (data_len < RADIUS_HEADER_LEN) return false;
+
+	packet_len = (buffer[2] * 256) + buffer[3];
+	if (packet_len < RADIUS_HEADER_LEN) return false;
+	if (packet_len > (size_t) data_len) return false;
+
+	/*
+	 *	Walk the plaintext attribute list (RFC 2865 TLVs:
+	 *	type=1 byte, length=1 byte, value=length-2 bytes).
+	 *	Attribute code 4 = NAS-IP-Address, always 4 bytes of value.
+	 */
+	offset = RADIUS_HEADER_LEN;
+	while (offset + 2 <= packet_len) {
+		uint8_t attr_type = buffer[offset];
+		uint8_t attr_len = buffer[offset + 1];
+
+		if (attr_len < 2) return false;
+		if (offset + attr_len > packet_len) return false;
+
+		if ((attr_type == PW_NAS_IP_ADDRESS) && (attr_len == 6)) {
+			memset(out, 0, sizeof(*out));
+			out->af = AF_INET;
+			out->prefix = 32;
+			memcpy(&out->ipaddr.ip4addr.s_addr, &buffer[offset + 2], 4);
+			return true;
+		}
+
+		offset += attr_len;
+	}
+
+	return false;
+}
 #endif
 
 /*
@@ -113,6 +167,8 @@ RADCLIENT *client_listener_find(rad_listen_t *listener,
 	int rcode;
 	REQUEST *request;
 	RADCLIENT *created;
+	fr_ipaddr_t nas_ipaddr;
+	bool have_nas_ipaddr = false;
 #endif
 	time_t now;
 	RADCLIENT *client;
@@ -130,7 +186,24 @@ RADCLIENT *client_listener_find(rad_listen_t *listener,
 	 */
 	rad_assert(clients != NULL);
 
+#ifdef WITH_DYNAMIC_CLIENTS
+	/*
+	 *	Composite-key lookup: peek the NAS-IP-Address out of the
+	 *	pending UDP datagram before the src-IP-only lookup would
+	 *	collide two hotspots sharing a tunnel source IP.
+	 */
+	if (client_list_has_nas_discriminator(clients)) {
+		have_nas_ipaddr = peek_nas_ip_address(listener->fd, sock->proto, &nas_ipaddr);
+	}
+
+	if (have_nas_ipaddr) {
+		client = client_find_by_nas(clients, ipaddr, &nas_ipaddr, sock->proto);
+	} else {
+		client = client_find(clients, ipaddr, sock->proto);
+	}
+#else
 	client = client_find(clients, ipaddr, sock->proto);
+#endif
 	if (!client) {
 		char name[256], buffer[128];
 

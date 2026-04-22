@@ -37,6 +37,14 @@ typedef struct radclient {
 	fr_ipaddr_t		ipaddr;			//!< IPv4/IPv6 address of the host.
 	fr_ipaddr_t		src_ipaddr;		//!< IPv4/IPv6 address to send responses
 							//!< from (family must match ipaddr).
+	fr_ipaddr_t		nas_ipaddr;		//!< NAS-IP-Address attribute value. Used
+							//!< as part of the composite cache key when
+							//!< the enclosing network has
+							//!< nas_ip_discriminator set.
+	bool			nas_ip_discriminator;	//!< When set on the enclosing network
+							//!< client, dynamic clients are cached by
+							//!< (src_ip, NAS-IP-Address) instead of
+							//!< src_ip only.
 
 	char const		*longname;		//!< Client identifier.
 	char const		*shortname;		//!< Client nickname.
@@ -167,6 +175,11 @@ RADCLIENT	*client_afrom_query(TALLOC_CTX *ctx, char const *identifier, char cons
 		CC_HINT(nonnull(2, 3));
 
 RADCLIENT	*client_find(RADCLIENT_LIST const *clients, fr_ipaddr_t const *ipaddr, int proto);
+
+RADCLIENT	*client_find_by_nas(RADCLIENT_LIST const *clients, fr_ipaddr_t const *ipaddr,
+				    fr_ipaddr_t const *nas_ipaddr, int proto);
+
+bool		client_list_has_nas_discriminator(RADCLIENT_LIST const *clients);
 
 RADCLIENT	*client_findbynumber(RADCLIENT_LIST const *clients, int number);
 
